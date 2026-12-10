@@ -1,4 +1,5 @@
-//! Static GPU metadata, matched by adapter LUID and collected once at enumeration.
+//! Static GPU metadata collected at enumeration. Graphics adapters use LUIDs;
+//! NVML-only devices match PnP driver properties by PCI address.
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -11,7 +12,10 @@ pub struct DirectXInfo {
 
 #[cfg(windows)]
 mod native {
-    use std::{collections::HashMap, mem::size_of};
+    use std::{
+        collections::{HashMap, HashSet},
+        mem::size_of,
+    };
 
     use windows::Win32::{
         Devices::{
@@ -22,9 +26,10 @@ mod native {
             },
             Display::DEVPKEY_Device_AdapterLuid,
             Properties::{
-                DEVPKEY_Device_DriverDate, DEVPKEY_Device_DriverVersion,
-                DEVPKEY_Device_LocationInfo, DEVPROP_TYPE_BINARY, DEVPROP_TYPE_FILETIME,
-                DEVPROP_TYPE_INT64, DEVPROP_TYPE_STRING, DEVPROP_TYPE_UINT64, DEVPROPTYPE,
+                DEVPKEY_Device_Address, DEVPKEY_Device_BusNumber, DEVPKEY_Device_DriverDate,
+                DEVPKEY_Device_DriverVersion, DEVPKEY_Device_LocationInfo, DEVPROP_TYPE_BINARY,
+                DEVPROP_TYPE_FILETIME, DEVPROP_TYPE_INT32, DEVPROP_TYPE_INT64, DEVPROP_TYPE_STRING,
+                DEVPROP_TYPE_UINT32, DEVPROP_TYPE_UINT64, DEVPROPTYPE,
             },
         },
         Foundation::{DEVPROPKEY, FILETIME, HMODULE, LUID, SYSTEMTIME},
@@ -42,9 +47,10 @@ mod native {
         System::Time::FileTimeToSystemTime,
     };
 
-    use windows::core::GUID;
+    use windows::core::{GUID, PCWSTR, w};
 
     use super::DirectXInfo;
+    use crate::hardware::vendor_gpu::Pci;
 
     // Native display-stack LUID property, also used by DXGI diagnostic tools:
     // https://github.com/fastfetch-cli/fastfetch/blob/dev/src/detection/gpu/gpu_windows.c
@@ -62,6 +68,24 @@ mod native {
         pub has_location: bool,
         /// The adapter's device, for its power state.
         pub device: Option<super::super::power::Device>,
+    }
+
+    #[derive(Default)]
+    pub(crate) struct DriverProperties {
+        pub version: Option<String>,
+        pub date: Option<String>,
+    }
+
+    impl DriverProperties {
+        fn read(node: u32) -> Self {
+            let version = property(node, &DEVPKEY_Device_DriverVersion)
+                .filter(|(kind, _)| *kind == DEVPROP_TYPE_STRING)
+                .and_then(|(_, data)| string(&data));
+            let date = property(node, &DEVPKEY_Device_DriverDate)
+                .filter(|(kind, _)| *kind == DEVPROP_TYPE_FILETIME)
+                .and_then(|(_, data)| date(&data));
+            Self { version, date }
+        }
     }
 
     struct DeviceSet(HDEVINFO);
@@ -92,6 +116,29 @@ mod native {
 
         pub fn driver(&mut self, luid: LUID) -> Driver {
             self.drivers.remove(&luid_bits(luid)).unwrap_or_default()
+        }
+
+        pub fn drivers_by_pci(wanted: &HashSet<Pci>) -> HashMap<Pci, DriverProperties> {
+            if wanted.is_empty() {
+                return HashMap::new();
+            }
+            crate::diagnostics::startup_phase("gpu.metadata.pnp-pci", || {
+                let mut drivers = HashMap::new();
+                for node in display_nodes(w!("PCI")) {
+                    let Some(pci) = node_pci(node).filter(|pci| wanted.contains(pci)) else {
+                        continue;
+                    };
+                    // A PCI address reported by more than one node is ambiguous.
+                    drivers
+                        .entry(pci)
+                        .and_modify(|driver| *driver = None)
+                        .or_insert_with(|| Some(DriverProperties::read(node)));
+                }
+                drivers
+                    .into_iter()
+                    .filter_map(|(pci, driver)| Some((pci, driver?)))
+                    .collect()
+            })
         }
 
         pub fn direct_x(&self, luid: LUID) -> Option<DirectXInfo> {
@@ -175,38 +222,41 @@ mod native {
         })
     }
 
-    fn drivers() -> HashMap<u64, Driver> {
-        let mut drivers = HashMap::new();
-        let Ok(set) = (unsafe {
-            SetupDiGetClassDevsW(Some(&GUID_DEVCLASS_DISPLAY), None, None, DIGCF_PRESENT)
-        }) else {
-            return drivers;
-        };
-        let set = DeviceSet(set);
-        for index in 0..256 {
+    fn display_nodes(enumerator: PCWSTR) -> impl Iterator<Item = u32> {
+        let set = unsafe {
+            SetupDiGetClassDevsW(
+                Some(&GUID_DEVCLASS_DISPLAY),
+                enumerator,
+                None,
+                DIGCF_PRESENT,
+            )
+        }
+        .ok()
+        .map(DeviceSet);
+        (0..256).map_while(move |index| {
+            let set = set.as_ref()?;
             let mut device = SP_DEVINFO_DATA {
                 cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
                 ..Default::default()
             };
-            if unsafe { SetupDiEnumDeviceInfo(set.0, index, &mut device) }.is_err() {
-                break;
-            }
+            unsafe { SetupDiEnumDeviceInfo(set.0, index, &mut device) }.ok()?;
+            Some(device.DevInst)
+        })
+    }
+
+    fn drivers() -> HashMap<u64, Driver> {
+        let mut drivers = HashMap::new();
+        for node in display_nodes(PCWSTR::null()) {
             let luid = [&DISPLAY_ADAPTER_LUID, &DEVPKEY_Device_AdapterLuid]
                 .into_iter()
                 .find_map(|key| {
-                    property(device.DevInst, key)
-                        .and_then(|(kind, bytes)| adapter_luid(kind, &bytes))
+                    property(node, key).and_then(|(kind, bytes)| adapter_luid(kind, &bytes))
                 });
             let Some(luid) = luid else {
                 continue;
             };
-            let version = property(device.DevInst, &DEVPKEY_Device_DriverVersion)
-                .filter(|(kind, _)| *kind == DEVPROP_TYPE_STRING)
-                .and_then(|(_, data)| string(&data));
-            let date = property(device.DevInst, &DEVPKEY_Device_DriverDate)
-                .filter(|(kind, _)| *kind == DEVPROP_TYPE_FILETIME)
-                .and_then(|(_, data)| date(&data));
-            let has_location = property(device.DevInst, &DEVPKEY_Device_LocationInfo)
+            let DriverProperties { version, date } = DriverProperties::read(node);
+            let has_location = property(node, &DEVPKEY_Device_LocationInfo)
                 .filter(|(kind, _)| *kind == DEVPROP_TYPE_STRING)
                 .and_then(|(_, data)| string(&data))
                 .is_some();
@@ -214,10 +264,36 @@ mod native {
                 version,
                 date,
                 has_location,
-                device: super::super::power::Device::of(device.DevInst),
+                device: super::super::power::Device::of(node),
             });
         }
         drivers
+    }
+
+    fn node_pci(node: u32) -> Option<Pci> {
+        let number = |key| {
+            let (kind, bytes) = property(node, key)?;
+            dword(kind, &bytes)
+        };
+        pci_address(
+            number(&DEVPKEY_Device_BusNumber)?,
+            number(&DEVPKEY_Device_Address)?,
+        )
+    }
+
+    pub(super) fn dword(kind: DEVPROPTYPE, bytes: &[u8]) -> Option<u32> {
+        if !matches!(kind, DEVPROP_TYPE_INT32 | DEVPROP_TYPE_UINT32) {
+            return None;
+        }
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    }
+
+    pub(super) fn pci_address(bus: u32, address: u32) -> Option<Pci> {
+        // PCI encodes the device in the high word and the function in the low word.
+        // Keep the full bus value for validation; NVML only lists domain zero.
+        let device = address >> 16;
+        let function = address & 0xffff;
+        (bus <= 255 && device < 32 && function < 8).then_some((bus, device, function))
     }
 
     fn property(node: u32, key: &DEVPROPKEY) -> Option<(DEVPROPTYPE, Vec<u8>)> {
@@ -281,14 +357,15 @@ mod native {
 }
 
 #[cfg(windows)]
-pub(super) use native::Metadata;
+pub(super) use native::{DriverProperties, Metadata};
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::native::{adapter_luid, capability, date, luid_bits, string};
+    use super::native::{adapter_luid, capability, date, dword, luid_bits, pci_address, string};
     use windows::Win32::{
         Devices::Properties::{
-            DEVPROP_TYPE_BINARY, DEVPROP_TYPE_INT64, DEVPROP_TYPE_STRING, DEVPROP_TYPE_UINT64,
+            DEVPROP_TYPE_BINARY, DEVPROP_TYPE_INT32, DEVPROP_TYPE_INT64, DEVPROP_TYPE_STRING,
+            DEVPROP_TYPE_UINT32, DEVPROP_TYPE_UINT64,
         },
         Foundation::LUID,
         Graphics::Direct3D::{D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_2},
@@ -319,6 +396,21 @@ mod tests {
         );
         assert_eq!(adapter_luid(DEVPROP_TYPE_BINARY, &[0; 7]), None);
         assert_eq!(adapter_luid(DEVPROP_TYPE_BINARY, &[0; 8]), None);
+    }
+
+    #[test]
+    fn pci_driver_matching_preserves_all_address_components() {
+        assert_eq!(pci_address(9, 0), Some((9, 0, 0)));
+        assert_eq!(pci_address(9, (23 << 16) | 4), Some((9, 23, 4)));
+        assert_eq!(pci_address(0x109, 0), None);
+        assert_eq!(pci_address(9, 32 << 16), None);
+        assert_eq!(pci_address(9, 8), None);
+        assert_eq!(pci_address(9, u32::MAX), None);
+        let bytes = 9u32.to_le_bytes();
+        assert_eq!(dword(DEVPROP_TYPE_INT32, &bytes), Some(9));
+        assert_eq!(dword(DEVPROP_TYPE_UINT32, &bytes), Some(9));
+        assert_eq!(dword(DEVPROP_TYPE_BINARY, &bytes), None);
+        assert_eq!(dword(DEVPROP_TYPE_INT32, &bytes[..3]), None);
     }
 
     #[test]

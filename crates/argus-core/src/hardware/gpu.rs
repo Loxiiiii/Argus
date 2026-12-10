@@ -6,6 +6,8 @@
 //! from NVML (`nvml.rs`), matched to the adapter by PCI address. The perf data
 //! and the vendor libraries are answered by the adapter's driver, which wakes
 //! an adapter that has powered down: `power.rs` decides when to ask.
+//! NVIDIA devices outside the graphics adapter list use NVML for their own
+//! device-level samples.
 
 #[cfg(windows)]
 use std::collections::HashSet;
@@ -46,17 +48,21 @@ use crate::diagnostics::{startup_native, startup_phase};
 use crate::gpu_process::{GpuAdapters, GpuMemoryLayout, pretty_engine};
 #[cfg(windows)]
 use crate::util::from_wide;
+#[cfg(windows)]
+mod compute;
 mod metadata;
 #[cfg(windows)]
 mod power;
+#[cfg(windows)]
+use compute::ComputeAdapter;
 pub use metadata::DirectXInfo;
 #[cfg(windows)]
 use power::Access;
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct GpuInfo {
-    /// Adapter LUID as a string.
+    /// Adapter LUID as a string, or a PCI-based id for an NVML-only GPU.
     pub id: String,
     #[serde(skip)]
     pub(crate) history_id: Option<String>,
@@ -269,13 +275,14 @@ fn hold(kept: &mut Option<f32>, read: Option<f32>) -> Option<f32> {
 #[cfg(windows)]
 pub(crate) struct GpuTracker {
     adapters: Vec<Adapter>,
+    compute: Vec<ComputeAdapter>,
     /// LUIDs of the adapters left out: software, display-only and compute-only
     /// adapters, and LUIDs another source named that no enumeration returned.
     ignored: HashSet<u64>,
     last: Option<Instant>,
     nvml: Option<Nvml>,
-    /// NVML is loaded with the first NVIDIA adapter that may be asked:
-    /// initializing it wakes every NVIDIA adapter.
+    /// Initializing NVML wakes NVIDIA adapters, so wait for an allowed read
+    /// when one is in the graphics adapter list.
     nvml_due: bool,
     /// Deferred NVML re-enumeration so refreshing adapters never wakes a D3-asleep NVIDIA GPU.
     nvml_refresh_due: bool,
@@ -319,6 +326,7 @@ impl GpuTracker {
             .unwrap_or_else(|| (Vec::new(), excluded.clone()));
         Self {
             adapters,
+            compute: Vec::new(),
             ignored,
             last: None,
             nvml: None,
@@ -378,15 +386,20 @@ impl GpuTracker {
         let listed: HashSet<u64> = next_luids.into_iter().collect();
         ignored.extend(unknown.iter().filter(|luid| !listed.contains(luid)));
         self.ignored = ignored;
+        self.compute
+            .retain(|gpu| !self.adapters.iter().any(|a| a.pci == Some(gpu.pci)));
         // Defer NVML re-enumeration to the next `Access::Read` on an NVIDIA
-        // adapter so refreshing never wakes a D3-asleep dGPU.
-        if changed || had_dead || had_refresh_trigger {
+        // adapter when one is present, just as for initial discovery.
+        if self.vendor_telemetry {
             if self.nvml.is_some() {
                 self.nvml_refresh_due = true;
             } else {
-                self.nvml_due = self.vendor_telemetry;
+                self.nvml_due = true;
             }
-            if self.vendor_telemetry {
+            if !self.adapters.iter().any(|a| a.nvidia) {
+                self.update_nvml_inventory();
+            }
+            if changed || had_dead || had_refresh_trigger {
                 self.vendor.refresh();
             }
         }
@@ -405,6 +418,32 @@ impl GpuTracker {
         for adapter in std::mem::take(&mut self.adapters) {
             close(adapter.handle, adapter.luid);
         }
+    }
+
+    fn update_nvml_inventory(&mut self) {
+        if std::mem::take(&mut self.nvml_due) {
+            self.nvml = Nvml::load();
+            self.nvml_refresh_due = false;
+        } else if std::mem::take(&mut self.nvml_refresh_due)
+            && let Some(nvml) = &mut self.nvml
+        {
+            nvml.refresh();
+        } else {
+            return;
+        }
+        self.compute = self.nvml.as_ref().map_or_else(Vec::new, |nvml| {
+            let known = self.adapters.iter().filter_map(|a| a.pci).collect();
+            let inventory: Vec<_> = nvml.inventory(known).collect();
+            let mut drivers =
+                metadata::Metadata::drivers_by_pci(&inventory.iter().map(|gpu| gpu.pci).collect());
+            inventory
+                .into_iter()
+                .map(|gpu| {
+                    let driver = drivers.remove(&gpu.pci).unwrap_or_default();
+                    ComputeAdapter::new(gpu, driver)
+                })
+                .collect()
+        });
     }
 
     pub(crate) fn sample(&mut self, busy_luids: super::BusyGpuSet<'_>) -> Vec<GpuStats> {
@@ -493,6 +532,17 @@ impl GpuTracker {
             })
             .collect();
 
+        // A TCC-only machine has no NVIDIA WDDM adapter to open the read gate.
+        if !self.adapters.iter().any(|a| a.nvidia)
+            || self
+                .adapters
+                .iter()
+                .zip(&samples)
+                .any(|(a, (_, access))| a.nvidia && *access == Access::Read)
+        {
+            self.update_nvml_inventory();
+        }
+
         let asked = self
             .adapters
             .iter()
@@ -523,16 +573,6 @@ impl GpuTracker {
                         stats.memory_clock_mhz = mhz(perf.MemoryFrequency);
                     }
                     a.driver_busy = false;
-                    if a.nvidia {
-                        if std::mem::take(&mut self.nvml_due) {
-                            self.nvml = Nvml::load();
-                            self.nvml_refresh_due = false;
-                        } else if std::mem::take(&mut self.nvml_refresh_due)
-                            && let Some(nvml) = &mut self.nvml
-                        {
-                            nvml.refresh();
-                        }
-                    }
                     if let (Some(nvml), Some((bus, device, function))) = (&self.nvml, a.pci) {
                         (stats.board_power, stats.board_power_limit) =
                             nvml.power(bus, device, function);
@@ -577,9 +617,15 @@ impl GpuTracker {
             stats.clock_max_mhz = hold(&mut a.clock_max_mhz, stats.clock_max_mhz);
             a.kept = DriverReadings::of(stats);
         }
-        if any_dead || self.nvml.as_ref().is_some_and(Nvml::take_gpu_lost) {
-            self.needs_refresh = true;
+        if let Some(nvml) = &self.nvml {
+            samples.extend(
+                self.compute
+                    .iter_mut()
+                    .map(|gpu| (gpu.sample(nvml), Access::Read)),
+            );
+            any_dead |= nvml.take_gpu_lost();
         }
+        self.needs_refresh |= any_dead;
         samples.into_iter().map(|(stats, _)| stats).collect()
     }
 }

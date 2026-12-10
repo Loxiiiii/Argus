@@ -1,11 +1,12 @@
-//! Board power and GPU-core activity from NVML (`nvml.dll`, which the
+//! GPU telemetry from NVML (`nvml.dll`, which the
 //! driver installs in System32). WDDM's adapter perf data leaves power empty
 //! on NVIDIA cards and only ever gives it as a share of the budget. Loaded from
 //! System32 only, never from the application or working directory; without an
 //! NVIDIA driver it is simply absent. NVML needs no administrator rights.
 
 use crate::diagnostics::{startup_native, startup_phase};
-use std::ffi::c_void;
+use std::collections::HashSet;
+use std::ffi::{CStr, c_char, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::HMODULE;
@@ -21,10 +22,15 @@ use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::core::{PCSTR, s, w};
 
 type Device = *mut c_void;
+type Pci = (u32, u32, u32);
 type Return = i32;
 const SUCCESS: Return = 0;
 /// `NVML_ERROR_GPU_IS_LOST` (TDR, eGPU removal, or driver reset).
 const GPU_IS_LOST: Return = 15;
+const TEMPERATURE_GPU: u32 = 0;
+const CLOCK_GRAPHICS: u32 = 0;
+const CLOCK_MEM: u32 = 2;
+const NAME_BUFFER_SIZE: usize = 96;
 
 /// `nvmlPciInfo_t` as filled by `nvmlDeviceGetPciInfo_v3`.
 #[repr(C)]
@@ -40,6 +46,36 @@ struct PciInfo {
 }
 
 type Query = unsafe extern "C" fn(Device, *mut u32) -> Return;
+type SensorQuery = unsafe extern "C" fn(Device, u32, *mut u32) -> Return;
+type NameQuery = unsafe extern "C" fn(Device, *mut c_char, u32) -> Return;
+type MemoryQuery = unsafe extern "C" fn(Device, *mut Memory) -> Return;
+
+/// The original nvmlMemory_t, in bytes, as filled by nvmlDeviceGetMemoryInfo.
+#[repr(C)]
+#[derive(Default)]
+pub(super) struct Memory {
+    pub total: u64,
+    free: u64,
+    pub used: u64,
+}
+
+pub(super) struct Inventory {
+    pub pci: Pci,
+    pub name: Option<String>,
+    pub total_memory: Option<u64>,
+    pub clock_max_mhz: Option<f32>,
+}
+
+#[derive(Default)]
+struct DeviceQueries {
+    name: Option<NameQuery>,
+    memory: Option<MemoryQuery>,
+    temperature: Option<SensorQuery>,
+    clock: Option<SensorQuery>,
+    max_clock: Option<SensorQuery>,
+    fan: Option<Query>,
+}
+
 #[repr(C)]
 #[derive(Default)]
 struct Utilization {
@@ -59,6 +95,7 @@ pub(crate) struct Nvml {
     power_usage: Query,
     power_limit: Query,
     utilization: Option<UtilizationQuery>,
+    queries: DeviceQueries,
     /// PCI bus and device number of each GPU NVML manages.
     devices: Vec<(u32, u32, u32, Device)>,
     gpu_lost: AtomicBool,
@@ -92,6 +129,14 @@ impl Nvml {
             let power_usage: Query = export(module, s!("nvmlDeviceGetPowerUsage"))?;
             let power_limit: Query = export(module, s!("nvmlDeviceGetEnforcedPowerLimit"))?;
             let utilization = export(module, s!("nvmlDeviceGetUtilizationRates"));
+            let queries = DeviceQueries {
+                name: export(module, s!("nvmlDeviceGetName")),
+                memory: export(module, s!("nvmlDeviceGetMemoryInfo")),
+                temperature: export(module, s!("nvmlDeviceGetTemperature")),
+                clock: export(module, s!("nvmlDeviceGetClockInfo")),
+                max_clock: export(module, s!("nvmlDeviceGetMaxClockInfo")),
+                fan: export(module, s!("nvmlDeviceGetFanSpeed")),
+            };
             // Initialized for the rest of the process; NVML is never shut down.
             if startup_native("nvml.init", 0, 0, || init()) != SUCCESS {
                 return None;
@@ -99,13 +144,14 @@ impl Nvml {
             let devices = enumerate_devices(count, by_index, pci_info)?;
             let released = startup_phase("nvml.release-startup-pages", release_startup_pages);
             log::info!(target: "argus_startup", "phase=nvml.released-pages; kib={}", released / 1024);
-            (!devices.is_empty()).then_some(Self {
+            Some(Self {
                 count,
                 by_index,
                 pci_info,
                 power_usage,
                 power_limit,
                 utilization,
+                queries,
                 devices,
                 gpu_lost: AtomicBool::new(false),
             })
@@ -130,51 +176,143 @@ impl Nvml {
         for &(bus, device, function, _) in &nvml.devices {
             nvml.power(bus, device, function);
             nvml.utilization(bus, device, function);
+            nvml.fan_percent((bus, device, function));
         }
         Some(nvml.devices.len())
+    }
+
+    /// Reads static metadata only for PCI addresses the caller does not manage.
+    pub(super) fn inventory(
+        &self,
+        mut known: HashSet<Pci>,
+    ) -> impl Iterator<Item = Inventory> + '_ {
+        let addresses = self
+            .devices
+            .iter()
+            .map(|&(bus, dev, func, _)| (bus, dev, func));
+        addresses.filter_map(move |pci| {
+            known.insert(pci).then(|| Inventory {
+                pci,
+                name: self.name(pci),
+                total_memory: self.memory(pci).map(|memory| memory.total),
+                clock_max_mhz: self.sensor(
+                    pci,
+                    "nvml.max-clock",
+                    self.queries.max_clock,
+                    CLOCK_GRAPHICS,
+                ),
+            })
+        })
+    }
+
+    fn handle(&self, (bus, dev, func): Pci) -> Option<Device> {
+        self.devices
+            .iter()
+            .find_map(|&(b, d, f, handle)| ((b, d, f) == (bus, dev, func)).then_some(handle))
+    }
+
+    fn read<T>(
+        &self,
+        (bus, dev, func): Pci,
+        phase: &'static str,
+        selector: u32,
+        mut value: T,
+        query: impl FnOnce(&mut T) -> Return,
+    ) -> Option<T> {
+        let status = startup_native(phase, pci_key(bus, dev, func), selector, || {
+            query(&mut value)
+        });
+        if status == GPU_IS_LOST {
+            self.gpu_lost.store(true, Ordering::Relaxed);
+        }
+        (status == SUCCESS).then_some(value)
+    }
+
+    fn name(&self, pci: Pci) -> Option<String> {
+        let query = self.queries.name?;
+        let handle = self.handle(pci)?;
+        let bytes = self.read(pci, "nvml.name", 0, [0; NAME_BUFFER_SIZE], |out| unsafe {
+            query(handle, out.as_mut_ptr().cast(), NAME_BUFFER_SIZE as u32)
+        })?;
+        let name = CStr::from_bytes_until_nul(&bytes).ok()?.to_string_lossy();
+        let name = name.trim();
+        (!name.is_empty()).then(|| name.to_owned())
+    }
+
+    pub(super) fn memory(&self, pci: Pci) -> Option<Memory> {
+        let query = self.queries.memory?;
+        let handle = self.handle(pci)?;
+        self.read(pci, "nvml.memory", 0, Memory::default(), |out| unsafe {
+            query(handle, out)
+        })
+        .filter(|memory| memory.total > 0 && memory.used <= memory.total)
+    }
+
+    fn sensor(
+        &self,
+        pci: Pci,
+        phase: &'static str,
+        query: Option<SensorQuery>,
+        selector: u32,
+    ) -> Option<f32> {
+        let query = query?;
+        let handle = self.handle(pci)?;
+        self.read(pci, phase, selector, 0, |out| unsafe {
+            query(handle, selector, out)
+        })
+        .map(|value| value as f32)
+    }
+
+    pub(super) fn temperature(&self, pci: Pci) -> Option<f32> {
+        self.sensor(
+            pci,
+            "nvml.temperature",
+            self.queries.temperature,
+            TEMPERATURE_GPU,
+        )
+    }
+
+    pub(super) fn clocks(&self, pci: Pci) -> (Option<f32>, Option<f32>) {
+        (
+            self.sensor(pci, "nvml.clock", self.queries.clock, CLOCK_GRAPHICS),
+            self.sensor(pci, "nvml.clock", self.queries.clock, CLOCK_MEM),
+        )
+    }
+
+    /// NVML returns percent of a product-specific fan speed, not RPM.
+    fn fan_percent(&self, pci: Pci) -> Option<u32> {
+        let query = self.queries.fan?;
+        let handle = self.handle(pci)?;
+        self.read(pci, "nvml.fan-percent", 0, 0, |out| unsafe {
+            query(handle, out)
+        })
     }
 
     /// Driver GPU-core activity, including CUDA workloads missing from WDDM nodes.
     /// Zero is valid; unsupported or invalid readings remain absent.
     pub fn utilization(&self, bus: u32, device: u32, function: u32) -> Option<f32> {
+        let pci = (bus, device, function);
         let query = self.utilization?;
-        let &(_, _, _, handle) = self
-            .devices
-            .iter()
-            .find(|&&(b, d, f, _)| (b, d, f) == (bus, device, function))?;
-        let mut value = Utilization::default();
-        let status = startup_native(
+        let handle = self.handle(pci)?;
+        let value = self.read(
+            pci,
             "nvml.utilization",
-            pci_key(bus, device, function),
             0,
-            || unsafe { query(handle, &mut value) },
-        );
-        if status == GPU_IS_LOST {
-            self.gpu_lost.store(true, Ordering::Relaxed);
-            return None;
-        }
-        (status == SUCCESS && value.gpu <= 100).then_some(value.gpu as f32)
+            Utilization::default(),
+            |out| unsafe { query(handle, out) },
+        )?;
+        (value.gpu <= 100).then_some(value.gpu as f32)
     }
 
     /// Board power draw and the limit the driver enforces, in watts.
     pub fn power(&self, bus: u32, device: u32, function: u32) -> (Option<f32>, Option<f32>) {
-        let Some(&(_, _, _, handle)) = self
-            .devices
-            .iter()
-            .find(|&&(b, d, f, _)| (b, d, f) == (bus, device, function))
-        else {
+        let pci = (bus, device, function);
+        let Some(handle) = self.handle(pci) else {
             return (None, None);
         };
         let read = |phase: &'static str, query: Query, allow_zero: bool| {
-            let mut milliwatts = 0;
-            let status = startup_native(phase, pci_key(bus, device, function), 0, || unsafe {
-                query(handle, &mut milliwatts)
-            });
-            if status == GPU_IS_LOST {
-                self.gpu_lost.store(true, Ordering::Relaxed);
-                return None;
-            }
-            (status == SUCCESS && (allow_zero || milliwatts > 0) && milliwatts <= 2_000_000)
+            let milliwatts = self.read(pci, phase, 0, 0, |out| unsafe { query(handle, out) })?;
+            ((allow_zero || milliwatts > 0) && milliwatts <= 2_000_000)
                 .then(|| milliwatts as f32 / 1000.0)
         };
         (
@@ -316,8 +454,7 @@ mod tests {
         }
         SUCCESS
     }
-    #[test]
-    fn driver_utilization_is_optional_bounded_and_matched_by_pci_address() {
+    fn fake_nvml(devices: Vec<(u32, u32, u32, Device)>) -> Nvml {
         unsafe extern "C" fn zero_count(_: *mut u32) -> Return {
             3
         }
@@ -327,16 +464,22 @@ mod tests {
         unsafe extern "C" fn no_pci(_: Device, _: *mut PciInfo) -> Return {
             3
         }
-        let mut nvml = Nvml {
+        Nvml {
             count: zero_count,
             by_index: no_device,
             pci_info: no_pci,
             power_usage: unavailable,
             power_limit: unavailable,
             utilization: Some(sample),
-            devices: vec![(1, 0, 0, 100usize as Device)],
+            queries: DeviceQueries::default(),
+            devices,
             gpu_lost: AtomicBool::new(false),
-        };
+        }
+    }
+
+    #[test]
+    fn driver_utilization_is_optional_bounded_and_matched_by_pci_address() {
+        let mut nvml = fake_nvml(vec![(1, 0, 0, 100usize as Device)]);
         assert_eq!(nvml.utilization(1, 0, 0), Some(100.0));
         assert_eq!(nvml.utilization(2, 0, 0), None);
         nvml.devices[0].3 = std::ptr::null_mut();
@@ -347,5 +490,54 @@ mod tests {
         }
         nvml.utilization = None;
         assert_eq!(nvml.utilization(1, 0, 0), None);
+    }
+
+    #[test]
+    fn inventory_excludes_graphics_pci_addresses_and_keeps_optional_metadata() {
+        let mut nvml = fake_nvml(vec![
+            (1, 0, 0, std::ptr::null_mut()),
+            (9, 0, 0, std::ptr::null_mut()),
+            (9, 0, 0, std::ptr::null_mut()),
+            (9, 0, 1, std::ptr::null_mut()),
+        ]);
+        unsafe extern "C" fn memory(_: Device, out: *mut Memory) -> Return {
+            unsafe {
+                *out = Memory {
+                    total: 16 << 30,
+                    free: 14 << 30,
+                    used: 2 << 30,
+                };
+            }
+            SUCCESS
+        }
+        nvml.queries.memory = Some(memory);
+        nvml.queries.fan = Some(unavailable);
+        let devices: Vec<_> = nvml.inventory(HashSet::from([(1, 0, 0)])).collect();
+        let addresses: Vec<_> = devices.iter().map(|gpu| gpu.pci).collect();
+        assert_eq!(addresses, [(9, 0, 0), (9, 0, 1)]);
+        assert_eq!(devices[0].name, None);
+        assert_eq!(devices[0].total_memory, Some(16 << 30));
+        assert_eq!(devices[0].clock_max_mhz, None);
+        assert_eq!(
+            nvml.memory((9, 0, 0)).map(|memory| memory.used),
+            Some(2 << 30)
+        );
+        assert_eq!(nvml.temperature((9, 0, 0)), None);
+        assert_eq!(nvml.fan_percent((9, 0, 0)), None);
+        assert!(!nvml.take_gpu_lost());
+    }
+
+    #[test]
+    fn unavailable_compute_sensor_requests_refresh_only_when_the_gpu_is_lost() {
+        unsafe extern "C" fn lost(_: Device, _: u32, _: *mut u32) -> Return {
+            GPU_IS_LOST
+        }
+        let mut nvml = fake_nvml(vec![(9, 0, 0, std::ptr::null_mut())]);
+        assert_eq!(nvml.temperature((9, 0, 0)), None);
+        assert!(!nvml.take_gpu_lost());
+        nvml.queries.temperature = Some(lost);
+        assert_eq!(nvml.temperature((9, 0, 0)), None);
+        assert!(nvml.take_gpu_lost());
+        assert!(!nvml.take_gpu_lost());
     }
 }
